@@ -29,24 +29,39 @@ narrower still, it wraps onto two lines:
   without the model, if that gives them 7; else two lines, the limits on the
   second.
 - Each usage metric renders as **icon · reset-countdown · progress-bar · %**, and
-  everything in it shares one threshold color driven by the percentage. A bar's
-  filled part is in that color, its empty part grey; the cells are ¾ high (`▆`),
-  so the bars of two lines don't touch.
+  everything in it shares one color (see below). A bar's filled part is in that
+  color, its empty part grey; the cells are ¾ high (`▆`), so the bars of two
+  lines don't touch.
 - The bars fill the terminal width (Claude Code passes it in `COLUMNS`): the bars
   of a line share the columns its text leaves free, less 5 at the right edge,
   where Claude Code cuts the status line short with a `…`. Without a width, they
   are 10 cells, on one line.
 
-The reset countdown and its styling escalate with usage, so a glance tells you
-both how full a limit is and how long until it clears:
+A limit's color shows its **pace**: the share of its window (5 hours, 7 days)
+still ahead over the share of its quota still left. At 1 you are using it
+exactly as fast as time passes; below 1 you are behind, above it ahead: at that
+rate you will hit the limit before it resets. The color is a gradient (truecolor)
+through these stops:
 
-| Usage | Color | Countdown | Flashing | Bar |
-|------:|-------|-----------|:--------:|-----|
-| ≤ 75% | 🟢 green | 1 unit (`4d`) | – | ✓ |
-| 76–90% | 🟡 yellow | 1 unit (`4d`) | – | ✓ |
-| 91–94% | 🔴 red | 2 units (`4d 15h`) | – | ✓ |
-| 95–99% | 🔴 red | 2 units | ⚡ pulses red↔dark-red | ✓ |
-| ≥ 100% | 🔴 red | 2 units | ⚡ | dropped → `⛔ 100% 4d 15h` |
+| Pace | 0 | 1 | 2 | 4 | 6 | → ∞ (quota gone) |
+|------|---|---|---|---|---|---|
+| Color | dark green | light green | yellow | orange | dark red | bright red (halfway at 12) |
+
+E.g. half the window gone with 50% used is pace 1, light green; with 75% used
+it is pace 2, yellow.
+
+The countdown and the bar escalate on their own scale:
+
+| Pace | | Usage | Countdown | Flashing | Bar |
+|-----:|-|------:|-----------|:--------:|-----|
+| ≤ 4 | and | ≤ 90% | 1 unit (`4d`) | – | ✓ |
+| > 4 | or | > 90% | 2 units (`4d 15h`) | – | ✓ |
+| > 6 | or | ≥ 95% | 2 units | ⚡ pulses red↔dark-red | ✓ |
+| | | ≥ 100% | 2 units | ⚡ | dropped → `⛔ 100% 4d 15h` |
+
+The context window, which has no window to pace against (and a limit when
+Claude Code sends no reset time), keeps fixed steps in the terminal's own
+colors: 🟢 green ≤ 75%, 🟡 yellow 76–90%, 🔴 red > 90%.
 
 It began life as a bash + `jq` script; at ~1 ms per invocation this Rust
 rewrite is roughly 20–40× faster, and renders without any external binaries
@@ -191,10 +206,12 @@ cargo test
 ```
 
 `render()` is pure over `(JSON, now, account, width)`, so the tests in `src/lib.rs` drive it with
-a fixed clock and assert exact output across every branch — the color/unit
-thresholds (75, 90), the flashing zone (95, checked on both even and odd seconds
-via `now`), the over-limit layout, the bars filling the width, the choice between
-one line, one line without the model and two lines (at its exact boundaries),
+a fixed clock and assert exact output across every branch — the pace and its
+color gradient, the context's thresholds (75, 90), the two-unit countdown (pace
+4, 90%), the flashing zone (pace 6, 95%, checked on both even and odd seconds
+via `now`), the over-limit layout, the bars filling the width, the choice
+between one line, one line without the model and two lines (at its exact
+boundaries),
 missing metrics, the cwd fallback, the account resolution, and malformed input
 degrading to defaults. The tests in `src/update.rs` cover the update's interval
 and its variable, the asset name per platform, and the checksum parsing.

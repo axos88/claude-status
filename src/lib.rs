@@ -9,10 +9,13 @@
 //   ⏳ <5h>  📅 <7d>
 //
 // Each usage metric renders as:  icon  reset-countdown  progress-bar  pct%,
-// all sharing one threshold color (green <=75, yellow 76-90, red >90). The
-// countdown shows two units in the red zone (one unit below it), pulses
-// red<->dark-red at >=95%, and at >=100% the bar is dropped, leaving
-// "⛔ <pct>% <countdown>".
+// all sharing one color, shaded by pace: the share of the window still ahead
+// over the share of the quota still left, from dark green (0) through light
+// green (1), yellow (2), orange (4) and dark red (6) towards bright red. The
+// countdown shows two units past pace 4 or 90% (one unit up to them), pulses
+// red<->dark-red past pace 6 or at >=95%, and at >=100% the bar is dropped, leaving
+// "⛔ <pct>% <countdown>". The context, which has no window (and a limit whose
+// reset time is unknown), keeps fixed steps: green <=75, yellow 76-90, red >90.
 //
 // The bars stretch to fill the terminal width: the bars of a line share the
 // columns its text leaves free. Without a width they are 10 cells, on one line.
@@ -36,12 +39,29 @@ const MAG: &str = "\x1b[35m";
 const RED: &str = "\x1b[31m";
 const YEL: &str = "\x1b[33m";
 const GRN: &str = "\x1b[32m";
-// per-second countdown pulse: red <-> dark red, when >= 95%
-const DRED: &str = "\x1b[38;5;88m";
+// the usage color scale: the colors at these paces, bright red past the last
+const SCALE: [(f64, [u8; 3]); 5] = [
+    (0.0, [0, 135, 0]),    // dark green
+    (1.0, [135, 215, 95]), // light green
+    (2.0, [255, 215, 0]),  // yellow
+    (4.0, [255, 135, 0]),  // orange
+    (6.0, DARK_RED),
+];
+const DARK_RED: [u8; 3] = [135, 0, 0];
+const BRIGHT_RED: [u8; 3] = [255, 0, 0];
+/// The pace and the usage % past which the countdown shows two units.
+const TWO_UNITS_PAST: (f64, i64) = (4.0, 90);
+/// The pace past which, and the usage % from which, the countdown pulses.
+const PULSE_PAST: f64 = 6.0;
+const PULSE_FROM: i64 = 95;
 // a bar's empty part
 const GREY: &str = "\x1b[90m";
 
 const SEP: &str = "  ";
+
+/// The windows of the limits, in seconds.
+const FIVE_HOURS: i64 = 5 * 3600;
+const SEVEN_DAYS: i64 = 7 * 86400;
 
 /// A bar cell, filled or empty (the color tells them apart): 3/4 high, so the
 /// bars of the two lines don't touch, as full blocks would.
@@ -81,6 +101,32 @@ fn text(v: &Value, path: &[&str], default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
+/// Truecolor foreground escape.
+fn fg([r, g, b]: [u8; 3]) -> String {
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+/// `from` blended towards `to` by `f` (0..=1).
+fn mix(from: [u8; 3], to: [u8; 3], f: f64) -> [u8; 3] {
+    let f = f.clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        (f64::from(from[i]) + (f64::from(to[i]) - f64::from(from[i])) * f).round() as u8
+    })
+}
+
+/// The color of pace `r` on SCALE: blended between its neighbouring stops,
+/// and past the last one approaching bright red, halfway there at twice it.
+fn shade(r: f64) -> String {
+    let r = r.max(0.0);
+    let (last, last_color) = SCALE[SCALE.len() - 1];
+    if r >= last {
+        return fg(mix(last_color, BRIGHT_RED, 1.0 - last / r));
+    }
+    let i = SCALE.iter().rposition(|&(at, _)| at <= r).unwrap_or(0);
+    let ((a, from), (b, to)) = (SCALE[i], SCALE[i + 1]);
+    fg(mix(from, to, (r - a) / (b - a)))
+}
+
 /// threshold color for a percentage: green ≤ 75, yellow 76–90, red > 90
 fn color_for(pct: i64) -> &'static str {
     if pct > 90 {
@@ -92,12 +138,24 @@ fn color_for(pct: i64) -> &'static str {
     }
 }
 
+/// A limit's pace: the share of its `window` still ahead (`left` seconds)
+/// over the share of its quota still left. 1 is on pace, more is ahead of it;
+/// infinite once the quota is gone.
+fn pace(pct: i64, left: i64, window: i64) -> f64 {
+    let quota_left = (100 - pct) as f64 / 100.0;
+    if quota_left <= 0.0 {
+        return f64::INFINITY;
+    }
+    let time_left = left.clamp(0, window) as f64 / window as f64;
+    time_left / quota_left
+}
+
 /// A piece of a line: text, or a bar whose width is decided per line by `layout`.
 #[derive(Clone)]
 enum Seg {
     Text(String),
-    /// the percentage it is filled to
-    Bar(i64),
+    /// the percentage it is filled to, and its color
+    Bar(i64, String),
 }
 
 /// Terminal cells taken by `s`: ANSI escapes take none, emoji two.
@@ -118,35 +176,34 @@ fn visible_width(s: &str) -> usize {
     plain.width()
 }
 
-/// colored progress bar `width` cells wide: `bar(42, 10)` -> "[▆▆▆▆▆▆▆▆▆▆]",
-/// the first 4 cells in the threshold color, the rest grey
-fn bar(pct: i64, width: usize) -> String {
+/// progress bar `width` cells wide: `bar(42, 10, c)` -> "[▆▆▆▆▆▆▆▆▆▆]",
+/// the first 4 cells in color `c`, the rest grey
+fn bar(pct: i64, width: usize, color: &str) -> String {
     let pct = pct.clamp(0, 100) as usize;
     let filled = (pct * width + 50) / 100; // integer rounding
     let cells = |n: usize| CELL.to_string().repeat(n);
     format!(
-        "{RESET}[{}{}{RESET}{GREY}{}{RESET}]",
-        color_for(pct as i64),
+        "{RESET}[{color}{}{RESET}{GREY}{}{RESET}]",
         cells(filled),
         cells(width - filled)
     )
 }
 
-/// the percentage after a bar: " 42%", in the threshold color
-fn pct_label(pct: i64) -> String {
+/// the percentage after a bar: " 42%", in `color`
+fn pct_label(pct: i64, color: &str) -> String {
     let pct = pct.clamp(0, 100);
-    format!(" {}{pct:3}%{RESET}", color_for(pct))
+    format!(" {color}{pct:3}%{RESET}")
 }
 
 /// The columns a line's bars share: those its text (and the bars' brackets)
 /// leave free of `columns`, keeping MARGIN; and the number of bars.
 fn bar_space(line: &[Seg], columns: usize) -> (usize, usize) {
-    let bars = line.iter().filter(|s| matches!(s, Seg::Bar(_))).count();
+    let bars = line.iter().filter(|s| matches!(s, Seg::Bar(..))).count();
     let fixed: usize = line
         .iter()
         .map(|s| match s {
             Seg::Text(t) => visible_width(t),
-            Seg::Bar(_) => 2,
+            Seg::Bar(..) => 2,
         })
         .sum();
     (columns.saturating_sub(fixed + MARGIN), bars)
@@ -168,13 +225,13 @@ fn layout(line: &[Seg], columns: Option<usize>) -> String {
     for seg in line {
         match seg {
             Seg::Text(t) => out.push_str(t),
-            Seg::Bar(pct) => {
+            Seg::Bar(pct, color) => {
                 let width = match space {
                     // spread evenly, the first bars taking the remainder
                     Some((free, bars)) => (free / bars + usize::from(i < free % bars)).max(MIN_BAR),
                     None => BAR_WIDTH,
                 };
-                out.push_str(&bar(*pct, width));
+                out.push_str(&bar(*pct, width, color));
                 i += 1;
             }
         }
@@ -222,26 +279,24 @@ fn fmt_left(mut s: i64) -> String {
     }
 }
 
-/// One usage metric. Color scales with `pct` (green/yellow/red); the reset
-/// countdown shows two units in the red zone and one unit below it, pulses
-/// red<->dark-red at >=95%, and at >=100% the bar/% give way to a ⛔.
-fn metric(label: &str, pct: i64, resets_at: i64, now: i64) -> Vec<Seg> {
-    let color = color_for(pct);
+/// One usage metric of a limit with a `window` seconds long. Its color shades
+/// by pace (by `pct` alone when the reset time is unknown); the reset
+/// countdown shows two units past pace 4 or 90% and one unit up to them, pulses
+/// red<->dark-red past pace 6 or at >=95%, and at >=100% the bar/% give way to a ⛔.
+fn metric(label: &str, pct: i64, resets_at: i64, window: i64, now: i64) -> Vec<Seg> {
+    let r = (resets_at > 0).then(|| pace(pct, resets_at - now, window));
+    let color = r.map_or_else(|| color_for(pct).to_owned(), shade);
+    let ahead = |past: f64| r.is_some_and(|r| r > past);
     // countdown color: pulse red<->dark-red each second once near the ceiling,
     // so motion is perceived even when the displayed digits don't change
-    let cd_color = if pct >= 95 {
-        if now % 2 == 0 {
-            RED
-        } else {
-            DRED
-        }
+    let cd_color = if pct >= PULSE_FROM || ahead(PULSE_PAST) {
+        fg(if now % 2 == 0 { BRIGHT_RED } else { DARK_RED })
     } else {
-        color
+        color.clone()
     };
-    // countdown text: two units in the red zone (>90), one unit below it
     let cd = if resets_at > 0 {
         let secs = resets_at - now;
-        let txt = if pct > 90 {
+        let txt = if ahead(TWO_UNITS_PAST.0) || pct > TWO_UNITS_PAST.1 {
             fmt_left(secs)
         } else {
             fmt_top(secs)
@@ -270,8 +325,8 @@ fn metric(label: &str, pct: i64, resets_at: i64, now: i64) -> Vec<Seg> {
         };
         vec![
             Seg::Text(format!("{DIM}{label}{RESET} {lead}")),
-            Seg::Bar(pct),
-            Seg::Text(pct_label(pct)),
+            Seg::Bar(pct, color.clone()),
+            Seg::Text(pct_label(pct, &color)),
         ]
     }
 }
@@ -366,21 +421,22 @@ pub fn render(v: &Value, now: i64, account: &str, columns: Option<usize>) -> Str
         "{YEL}👤 {account}{RESET}{SEP}{CYAN}📁 {folder}{RESET}{SEP}"
     ));
     let model = Seg::Text(format!("{BOLD}{MAG}🤖 {model}{RESET}{SEP}"));
+    let ctx_color = color_for(ctx).to_owned();
     let context = [
         Seg::Text("🧠 ".to_owned()),
-        Seg::Bar(ctx),
-        Seg::Text(pct_label(ctx)),
+        Seg::Bar(ctx, ctx_color.clone()),
+        Seg::Text(pct_label(ctx, &ctx_color)),
     ];
 
     let mut limits = Vec::new();
     if five >= 0 {
-        limits.extend(metric("⏳", five, five_reset, now));
+        limits.extend(metric("⏳", five, five_reset, FIVE_HOURS, now));
     }
     if seven >= 0 {
         if !limits.is_empty() {
             limits.push(Seg::Text(SEP.to_owned()));
         }
-        limits.extend(metric("📅", seven, seven_reset, now));
+        limits.extend(metric("📅", seven, seven_reset, SEVEN_DAYS, now));
     }
 
     // account and folder, the model if `with_model`, the context, and the limits
@@ -425,6 +481,8 @@ mod tests {
     // stable "4d" (one unit) / "4d 15h" (two units) regardless of small deltas.
     const NOW: i64 = 1_000_000_000;
     const FAR: i64 = NOW + 400_000; // 4d 15h 6m 40s
+    /// Half the five-hour window gone: 2h 30m left.
+    const HALF: i64 = NOW + FIVE_HOURS / 2;
 
     /// Remove ANSI SGR escapes so layout can be asserted without color noise.
     fn strip(s: &str) -> String {
@@ -465,7 +523,7 @@ mod tests {
             "workspace": {"current_dir": "/home/me/claude-status"},
             "context_window": {"used_percentage": ctx},
             "rate_limits": {
-                "five_hour": {"used_percentage": five, "resets_at": FAR},
+                "five_hour": {"used_percentage": five, "resets_at": NOW + 4 * 3600},
                 "seven_day": {"used_percentage": seven, "resets_at": FAR}
             }
         })
@@ -479,6 +537,11 @@ mod tests {
             .collect()
     }
 
+    /// The truecolor escape for these components.
+    fn rgb(r: u8, g: u8, b: u8) -> String {
+        fg([r, g, b])
+    }
+
     #[test]
     fn color_thresholds() {
         assert_eq!(color_for(0), GRN);
@@ -487,6 +550,38 @@ mod tests {
         assert_eq!(color_for(90), YEL); // 90 stays yellow
         assert_eq!(color_for(91), RED); // 91 first red ("over 90")
         assert_eq!(color_for(200), RED);
+    }
+
+    #[test]
+    fn the_scale_blends_between_its_stops() {
+        assert_eq!(shade(0.0), rgb(0, 135, 0)); // dark green
+        assert_eq!(shade(0.5), rgb(68, 175, 48));
+        assert_eq!(shade(1.0), rgb(135, 215, 95)); // light green
+        assert_eq!(shade(2.0), rgb(255, 215, 0)); // yellow
+        assert_eq!(shade(3.0), rgb(255, 175, 0));
+        assert_eq!(shade(4.0), rgb(255, 135, 0)); // orange
+        assert_eq!(shade(5.0), rgb(195, 68, 0));
+        assert_eq!(shade(6.0), rgb(135, 0, 0)); // dark red
+        assert_eq!(shade(12.0), rgb(195, 0, 0)); // halfway to bright red
+        assert_eq!(shade(f64::INFINITY), rgb(255, 0, 0)); // bright red
+        assert_eq!(shade(-1.0), shade(0.0)); // clamped
+    }
+
+    #[test]
+    fn pace_is_time_left_over_quota_left() {
+        let w = FIVE_HOURS;
+        let half = w / 2;
+        assert_eq!(pace(0, w, w), 1.0); // nothing used at the start: on pace
+        assert_eq!(pace(50, half, w), 1.0);
+        assert_eq!(pace(75, half, w), 2.0);
+        assert_eq!(pace(80, w / 10, w), 0.5); // well behind it
+        assert!((pace(60, w * 6 / 10, w) - 1.5).abs() < 1e-9);
+        assert_eq!(pace(99, 0, w), 0.0); // the reset is due
+                                         // the quota gone: infinitely ahead, whatever the time
+        assert_eq!(pace(100, 0, w), f64::INFINITY);
+        assert_eq!(pace(135, half, w), f64::INFINITY);
+        // more time left than the window holds counts as the whole window
+        assert_eq!(pace(30, 10 * w, w), pace(30, w, w));
     }
 
     #[test]
@@ -502,8 +597,8 @@ mod tests {
     #[test]
     fn full_line_green_zone() {
         assert_eq!(
-            plain(&with_five(30, FAR), NOW),
-            "👤 akos  📁 ?  🤖 Opus  🧠 [▆▆▆▆▆▆▆▆▆▆]  40%  ⏳ 4d [▆▆▆▆▆▆▆▆▆▆]  30%"
+            plain(&with_five(30, HALF), NOW),
+            "👤 akos  📁 ?  🤖 Opus  🧠 [▆▆▆▆▆▆▆▆▆▆]  40%  ⏳ 2h [▆▆▆▆▆▆▆▆▆▆]  30%"
         );
     }
 
@@ -536,18 +631,18 @@ mod tests {
     }
 
     #[test]
-    fn bar_fills_in_the_threshold_color_and_empties_in_grey() {
+    fn bar_fills_in_its_color_and_empties_in_grey() {
         assert_eq!(
-            bar(42, 10),
-            format!("{RESET}[{GRN}▆▆▆▆{RESET}{GREY}▆▆▆▆▆▆{RESET}]")
+            bar(42, 10, "C"),
+            format!("{RESET}[C▆▆▆▆{RESET}{GREY}▆▆▆▆▆▆{RESET}]")
         );
         assert_eq!(
-            bar(80, 5),
-            format!("{RESET}[{YEL}▆▆▆▆{RESET}{GREY}▆{RESET}]")
+            bar(80, 5, "C"),
+            format!("{RESET}[C▆▆▆▆{RESET}{GREY}▆{RESET}]")
         );
         assert_eq!(
-            bar(150, 4),
-            format!("{RESET}[{RED}▆▆▆▆{RESET}{GREY}{RESET}]")
+            bar(150, 4, "C"),
+            format!("{RESET}[C▆▆▆▆{RESET}{GREY}{RESET}]")
         ); // clamped
     }
 
@@ -585,45 +680,84 @@ mod tests {
     }
 
     #[test]
-    fn green_countdown_is_one_unit_and_green() {
-        let out = render(&with_five(30, FAR), NOW, "akos", None);
-        assert!(strip(&out).contains("⏳ 4d [")); // one unit, then the bar
-        assert!(out.contains(&format!("{GRN}4d{RESET}"))); // colored to match
+    fn on_pace_countdown_is_one_unit_in_the_pace_color() {
+        let out = render(&with_five(50, HALF), NOW, "akos", None);
+        assert!(strip(&out).contains("⏳ 2h [")); // one unit, then the bar
+        let light_green = shade(1.0);
+        assert!(out.contains(&format!("{light_green}2h{RESET}"))); // colored to match
+        assert!(out.contains(&format!("[{light_green}▆")));
+        assert!(out.contains(&format!(" {light_green} 50%")));
     }
 
     #[test]
-    fn yellow_zone_76_to_90() {
-        for pct in [76, 80, 90] {
-            let out = render(&with_five(pct, FAR), NOW, "akos", None);
-            assert!(strip(&out).contains("⏳ 4d [")); // still one unit
-            assert!(out.contains(&format!("{YEL}4d{RESET}")));
+    fn the_same_usage_shades_by_the_time_left() {
+        // 80% with 30m of 5h left: well behind the pace
+        let out = render(&with_five(80, NOW + FIVE_HOURS / 10), NOW, "akos", None);
+        assert!(out.contains(&format!("{}30m{RESET}", shade(0.5))));
+        // 80% with 2h 30m left: ahead of it, past yellow
+        let out = render(&with_five(80, HALF), NOW, "akos", None);
+        assert!(out.contains(&format!("{}2h{RESET}", shade(2.5))));
+    }
+
+    #[test]
+    fn two_units_past_pace_4_or_90_percent() {
+        let two_hours = NOW + 7200; // 40% of the window left
+                                    // pace 4 at 90%: one unit
+        assert!(plain(&with_five(90, two_hours), NOW).contains("⏳ 2h ["));
+        // pace 4.17 at 88%: two units
+        assert!(plain(&with_five(88, HALF), NOW).contains("⏳ 2h 30m ["));
+        // pace 3.85 at 87%: one unit
+        assert!(plain(&with_five(87, HALF), NOW).contains("⏳ 2h ["));
+        // 91% at pace 0.11: two units
+        assert!(plain(&with_five(91, NOW + 180), NOW).contains("⏳ 3m 0s ["));
+    }
+
+    #[test]
+    fn steady_up_to_pace_6_below_95_percent() {
+        // pace 5.56 at 91%: two units, not pulsing
+        let color = shade(pace(91, FIVE_HOURS / 2, FIVE_HOURS));
+        for now in [NOW, NOW + 1] {
+            let out = render(&with_five(91, HALF + now - NOW), now, "akos", None);
+            assert!(out.contains(&format!("{color}2h 30m{RESET}")));
         }
     }
 
     #[test]
-    fn red_zone_switches_to_two_units_and_stays_static_below_95() {
-        let out = render(&with_five(92, FAR), NOW, "akos", None);
-        assert!(strip(&out).contains("⏳ 4d 15h [")); // two units, bar present
-        assert!(out.contains(&format!("{RED}4d 15h{RESET}")));
-        assert!(!out.contains(DRED)); // 92 < 95 -> not flashing
-    }
-
-    #[test]
-    fn flashing_at_95_pulses_on_odd_seconds() {
-        // bar is still present in the 95–99 band
-        assert!(plain(&with_five(95, FAR), NOW).contains("⏳ 4d 15h ["));
-        // even second -> bright red, no dark-red anywhere
-        assert!(!render(&with_five(95, FAR), NOW, "akos", None).contains(DRED));
-        // odd second -> countdown pulses to dark red
-        assert!(render(&with_five(95, FAR), NOW + 1, "akos", None).contains(DRED));
+    fn pulses_past_pace_6_or_from_95_percent() {
+        // pace 6.25 at 92%, and pace 0.2 at 95%
+        for (pct, left, cd) in [(92, FIVE_HOURS / 2, "2h 30m"), (95, 180, "3m 0s")] {
+            let at = |now| render(&with_five(pct, now + left), now, "akos", None);
+            // the bar stays
+            assert!(strip(&at(NOW)).contains(&format!("⏳ {cd} [")));
+            // even second -> bright red, odd second -> dark red
+            assert!(at(NOW).contains(&format!("{}{cd}{RESET}", rgb(255, 0, 0))));
+            assert!(at(NOW + 1).contains(&format!("{}{cd}{RESET}", rgb(135, 0, 0))));
+        }
     }
 
     #[test]
     fn over_limit_drops_bar_shows_flag_and_percent() {
-        let s = plain(&with_five(100, FAR), NOW);
-        assert!(s.ends_with("  ⏳ ⛔ 100% 4d 15h")); // ⛔, %, then countdown, no bar
-                                                     // and >135% keeps rendering the real percentage
-        assert!(plain(&with_five(135, FAR), NOW).contains("⛔ 135%"));
+        let out = render(&with_five(100, HALF), NOW, "akos", None);
+        assert!(strip(&out).ends_with("  ⏳ ⛔ 100% 2h 30m")); // ⛔, %, then countdown, no bar
+                                                               // bright red
+        assert!(out.contains(&format!("{}100%", rgb(255, 0, 0))));
+        // and >135% keeps rendering the real percentage
+        assert!(plain(&with_five(135, HALF), NOW).contains("⛔ 135%"));
+    }
+
+    #[test]
+    fn without_a_reset_time_a_limit_keeps_the_fixed_steps() {
+        assert!(render(&with_five(20, 0), NOW, "akos", None).contains(&format!(" {GRN} 20%")));
+        assert!(render(&with_five(80, 0), NOW, "akos", None).contains(&format!(" {YEL} 80%")));
+        assert!(render(&with_five(95, 0), NOW, "akos", None).contains(&format!(" {RED} 95%")));
+    }
+
+    #[test]
+    fn the_context_keeps_the_fixed_steps() {
+        for (ctx, color) in [(75, GRN), (76, YEL), (91, RED)] {
+            let out = render(&with_both(ctx, 55, 20), NOW, "akos", None);
+            assert!(out.contains(&format!(" {color}{ctx:3}%")), "{ctx}");
+        }
     }
 
     #[test]
